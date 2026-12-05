@@ -145,6 +145,15 @@ type CodeAct<'R, 'K
 
     let agents = ConcurrentDictionary<string, SessionAgents<'K>>(StringComparer.Ordinal)
 
+    /// A session's workspace snapshots as the hands of its turn give them (T205b: `lem.diff`).
+    let snapshotsAt =
+        ConcurrentDictionary<string, Snapshots option>(StringComparer.Ordinal)
+
+    let snapshotsOf (session: string) () : Snapshots option =
+        match snapshotsAt.TryGetValue session with
+        | true, snapshots -> snapshots
+        | _ -> None
+
     /// A session's agents as the hands of its turn give them (T213).
     let agentsOf (session: string) : SessionAgents<'K> =
         agents.GetOrAdd(session, (fun _ -> SessionAgents<'K>()))
@@ -308,6 +317,7 @@ type CodeAct<'R, 'K
                     fun settings ->
                         [
                             Recall.binding (journalOf id) config.Blobs
+                            DiffBindings.diff (snapshotsOf id) (journalOf id) settings.Exclusions
                             HistoryBindings.compact (asksOf id)
                             HistoryBindings.list (transcriptOf id) settings.Exclusions
                             HistoryBindings.read
@@ -1035,6 +1045,27 @@ type CodeAct<'R, 'K
             | _ -> return before, None
         }
 
+    /// Journals the workspace after a call that changed it (T205b), before the call's receipt: with
+    /// the snapshot before it, what the agent changed, for diffs and undo.
+    let journalChanged
+        (kernel: SessionKernel<'K>)
+        (prefix: string)
+        (call: CallRef)
+        (before: SnapshotRef option)
+        (after: SnapshotRef option)
+        : Eff<'R, unit> =
+        eff {
+            match before, after with
+            | Some before, Some after when after.Tree <> before.Tree ->
+                do!
+                    (writerOf kernel.Session)
+                        .Append(
+                            $"{prefix}/step/{call.Step}/call/{call.Index}/attempt/{call.Attempt}/changed",
+                            StepEvent.CallChanged { Call = call; Snapshot = after }
+                        )
+            | _ -> ()
+        }
+
     let turn
         (context: TurnContext<'R>)
         (hands: Hands<'K>)
@@ -1193,7 +1224,7 @@ type CodeAct<'R, 'K
                                             snapshot
 
                                     // The files the call changed this time (T205a).
-                                    let! _, changed =
+                                    let! after, changed =
                                         changesAfter
                                             hands
                                             settings
@@ -1201,6 +1232,8 @@ type CodeAct<'R, 'K
                                             action
                                             snapshot
                                             $"{prefix} step {call.Step} again, after"
+
+                                    do! journalChanged kernel prefix again snapshot after
 
                                     let executed = ChangedFiles.attach changed executed
 
@@ -1620,6 +1653,23 @@ type CodeAct<'R, 'K
                                                 | _ -> Eff.ret (snapshot |> Option.flatten, None)
 
                                             match decoded with
+                                            | Some(Ok _) ->
+                                                do!
+                                                    journalChanged
+                                                        kernel
+                                                        prefix
+                                                        {
+                                                            Turn = start.Turn
+                                                            Step = step
+                                                            Index = index + 1
+                                                            Id = toolCall.Id
+                                                            Attempt = 1
+                                                        }
+                                                        (snapshot |> Option.flatten)
+                                                        after
+                                            | _ -> ()
+
+                                            match decoded with
                                             | Some(Ok _) -> snapshot <- Some after
                                             | _ -> ()
 
@@ -1834,6 +1884,7 @@ type CodeAct<'R, 'K
 
                 envs[start.Session] <- hands.Env
                 (jobsOf start.Session).Hands <- hands.Jobs
+                snapshotsAt[start.Session] <- hands.Snapshots
                 (agentsOf start.Session).Hands <- hands.Agents
                 (agentsOf start.Session).Begin()
                 kernel.Allowed <- hands.Agents.Allowed
@@ -1907,6 +1958,7 @@ type CodeAct<'R, 'K
                         let kernel = kernelOf session
                         envs[session] <- hands.Env
                         (jobsOf session).Hands <- hands.Jobs
+                        snapshotsAt[session] <- hands.Snapshots
                         (agentsOf session).Hands <- hands.Agents
                         (agentsOf session).Begin()
                         kernel.Allowed <- hands.Agents.Allowed
